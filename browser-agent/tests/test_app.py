@@ -32,7 +32,7 @@ class SearchIsolationTests(unittest.TestCase):
                     conn.executemany(
                         """INSERT INTO search_jobs
                            (id,query,requested,status,created_at,updated_at)
-                           VALUES (?,?,1,'completed','2026-01-01','2026-01-01')""",
+                           VALUES (?,?,?,?,?,?)""",
                         [("job-a", "Cafés CABA", 1, "completed", "2026-01-01", "2026-01-01"), ("job-b", "Dentistas CABA", 1, "completed", "2026-01-01", "2026-01-01")]
                     )
                 cafe = app.Prospect(
