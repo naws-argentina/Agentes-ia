@@ -34,7 +34,7 @@ SESSION_COOKIE = "prospection_session"
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=8, max_length=500)
-    limit: int = Field(default=10, ge=1, le=15)
+    limit: int = Field(default=50, ge=1, le=100)
 
 
 class Prospect(BaseModel):
@@ -119,6 +119,17 @@ def init_db() -> None:
                 source_url TEXT, opportunity TEXT, evidence TEXT, created_at TEXT NOT NULL
             )
         """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(prospects)")}
+        if "contact_status" not in columns:
+            conn.execute("ALTER TABLE prospects ADD COLUMN contact_status TEXT NOT NULL DEFAULT 'pendiente'")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS search_jobs (
+                id TEXT PRIMARY KEY, query TEXT NOT NULL, requested INTEGER NOT NULL,
+                status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0,
+                found INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0,
+                summary TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )
+        """)
         conn.commit()
 
 
@@ -160,63 +171,96 @@ def get_prospects(limit: int = 200) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def update_job(job_id: str, **values) -> None:
+    init_db()
+    allowed = {"status", "progress", "found", "saved", "summary", "error"}
+    fields = [(k, v) for k, v in values.items() if k in allowed]
+    if not fields:
+        return
+    fields.append(("updated_at", datetime.now(timezone.utc).isoformat()))
+    assignments = ", ".join(f"{key}=?" for key, _ in fields)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(f"UPDATE search_jobs SET {assignments} WHERE id=?",
+                     [value for _, value in fields] + [job_id])
+        conn.commit()
+
+
+def read_job(job_id: str) -> Optional[dict]:
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM search_jobs WHERE id=?", (job_id,)).fetchone()
+    return dict(row) if row else None
+
+
 async def run_search(job_id: str, query: str, limit: int) -> None:
-    jobs[job_id]["status"] = "running"
+    update_job(job_id, status="running", error=None)
     try:
         api_key = os.getenv("GOOGLE_API_KEY", "").strip()
         if not api_key:
-            raise RuntimeError("Falta GOOGLE_API_KEY. Creá una clave en Google AI Studio y agregala a Codespaces Secrets.")
-
-        task = f"""
-        Investigá prospectos comerciales usando solamente información pública.
-        Consulta: {query}
-        Máximo: {limit} negocios.
-
-        Buscá en motores de búsqueda, Google Maps y páginas públicas de empresas o perfiles
-        comerciales. Para cada negocio devolvé nombre, rubro, localidad, sitio web, teléfono
-        y correo publicados, URL pública de Instagram/Facebook si aparece, URL de fuente y
-        una oportunidad comercial concreta basada en evidencia visible.
-
-        Reglas obligatorias:
-        - No inventes datos ni completes información por inferencia; si falta, usá null.
-        - Incluí una URL de fuente verificable por negocio.
-        - No inicies sesión ni uses credenciales; no eludas CAPTCHA, bloqueos, controles de
-          acceso ni límites técnicos. Si un sitio bloquea la automatización, saltealo.
-        - No accedas a mensajes privados, grupos cerrados ni datos personales no públicos.
-        - No envíes mensajes, no publiques ni completes formularios. Solo lectura pública.
-        - Evitá duplicados y priorizá negocios reales de Argentina.
-        Devolvé como máximo {limit} resultados estructurados.
-        """
-
+            raise RuntimeError("Falta GOOGLE_API_KEY en Codespaces Secrets.")
         llm = ChatGoogle(model=MODEL, api_key=api_key)
-        # Importante: Browser("chromium") fuerza Chromium local dentro de Codespaces.
-        # No usar Browser() sin argumento: Browser Use 1.x puede iniciar su navegador Cloud pago.
         browser = Browser("chromium", headless=True)
-        agent = Agent(
-            task=task,
-            llm=llm,
-            browser=browser,
-            output_model_schema=ProspectBatch,
-            extend_system_message=(
-                "Sos un asistente de investigación comercial. Usá solo datos comerciales "
-                "públicos. No contactes personas ni ejecutes acciones de envío. No intentes "
-                "sortear controles de acceso."
-            ),
-            judge=False,
-        )
-        result = await agent.run(max_steps=12, timeout=240)
-        structured = result.structured_output
-        prospects = structured.prospects[:limit] if structured and getattr(structured, "prospects", None) else []
-        saved = save_prospects(prospects) if prospects else 0
-        jobs[job_id].update({
-            "status": "completed", "agent_status": result.status, "success": result.is_successful(),
-            "found": len(prospects), "saved": saved,
-            "results": [p.model_dump() for p in prospects],
-            "summary": result.final_result() or result.partial or "El agente no entregó un resumen.",
-            "error": result.error,
-        })
+        total_found = 0
+        total_saved = 0
+        summaries = []
+        batch_size = 10
+        for offset in range(0, limit, batch_size):
+            batch_limit = min(batch_size, limit - offset)
+            batch_number = offset // batch_size + 1
+            task = f"""
+            Investigá hasta {batch_limit} negocios comerciales REALES en Argentina.
+            Búsqueda y zona solicitada: {query}
+            Lote {batch_number}: buscá negocios distintos y ampliá la cobertura dentro
+            de la zona indicada. Consultá buscadores, Google Maps y páginas públicas de
+            empresas o perfiles comerciales de Instagram y Facebook cuando sean accesibles
+            sin iniciar sesión. Devolvé nombre, rubro, localidad, sitio web, teléfono y
+            correo publicados, URL pública de Instagram/Facebook, URL de fuente y una
+            oportunidad comercial respaldada por evidencia.
+            No inventes ni infieras datos; si falta, null. Incluí una fuente verificable.
+            No inicies sesión ni uses credenciales; no eludas CAPTCHA, bloqueos ni controles.
+            No accedas a mensajes, grupos cerrados ni datos personales no públicos.
+            No envíes mensajes ni completes formularios. Solo lectura pública.
+            Evitá duplicados y no rellenes cupos con datos no verificados.
+            Devolvé como máximo {batch_limit} resultados estructurados.
+            """
+            agent = Agent(
+                task=task, llm=llm, browser=browser,
+                output_model_schema=ProspectBatch,
+                extend_system_message=(
+                    "Sos un asistente de investigación comercial. Usá solo datos comerciales "
+                    "públicos y verificables. No contactes personas ni sortees controles."
+                ),
+                judge=False,
+            )
+            result = await agent.run(max_steps=16, timeout=300)
+            structured = result.structured_output
+            prospects = structured.prospects[:batch_limit] if structured and getattr(structured, "prospects", None) else []
+            saved = save_prospects(prospects) if prospects else 0
+            total_found += len(prospects)
+            total_saved += saved
+            summary = result.final_result() or result.partial or ""
+            if summary:
+                summaries.append(str(summary)[:1500])
+            update_job(job_id, progress=min(offset + batch_limit, limit),
+                       found=total_found, saved=total_saved,
+                       summary="\\n".join(summaries[-3:]))
+        update_job(job_id, status="completed", progress=limit, found=total_found,
+                   saved=total_saved, summary="\\n".join(summaries[-3:]) or
+                   "La investigación terminó. Revisá los resultados guardados.")
     except Exception as exc:
-        jobs[job_id].update({"status": "error", "error": str(exc)[:1200]})
+        update_job(job_id, status="error", error=str(exc)[:1200])
+
+
+@app.on_event("startup")
+async def resume_interrupted_jobs():
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, query, requested FROM search_jobs WHERE status IN ('queued','running')"
+        ).fetchall()
+    for job_id, query, requested in rows:
+        asyncio.create_task(run_search(job_id, query, requested))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -234,19 +278,25 @@ async def start_search(body: SearchRequest, _: str = Depends(require_auth)):
     if not os.getenv("GOOGLE_API_KEY", "").strip():
         raise HTTPException(status_code=503, detail="Falta GOOGLE_API_KEY en Codespaces Secrets.")
     job_id = str(uuid.uuid4())
-    jobs[job_id] = {"id": job_id, "status": "queued", "query": body.query,
-                    "created_at": datetime.now(timezone.utc).isoformat()}
+    now = datetime.now(timezone.utc).isoformat()
+    init_db()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """INSERT INTO search_jobs (id,query,requested,status,created_at,updated_at)
+               VALUES (?,?,?,'queued',?,?)""",
+            (job_id, body.query, body.limit, now, now)
+        )
+        conn.commit()
     asyncio.create_task(run_search(job_id, body.query, body.limit))
     return {"job_id": job_id, "status": "queued"}
 
 
 @app.get("/api/jobs/{job_id}")
 async def job_status(job_id: str, _: str = Depends(require_auth)):
-    job = jobs.get(job_id)
+    job = read_job(job_id)
     if not job:
-        raise HTTPException(status_code=404, detail="Trabajo no encontrado. Si reiniciaste Codespaces, iniciá otra búsqueda.")
+        raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
     return job
-
 
 @app.get("/api/prospects")
 async def prospects(_: str = Depends(require_auth)):
@@ -259,7 +309,7 @@ async def export_csv(_: str = Depends(require_auth)):
     output = io.StringIO()
     columns = ["business_name", "category", "city", "website", "public_phone",
                "public_email", "instagram_url", "facebook_url", "source_url",
-               "opportunity", "evidence", "created_at"]
+               "opportunity", "evidence", "contact_status", "created_at"]
     writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
@@ -286,7 +336,7 @@ button:disabled{opacity:.55}.muted{color:#64748b;font-size:13px}.status{padding:
 <header><h1>Prospección comercial</h1><p>Investigación de negocios con Browser Use y Chromium local en Codespaces.</p></header>
 <section class="panel"><label for="query">¿Qué clientes buscamos?</label>
 <textarea id="query" placeholder="Ej.: consultorios odontológicos de CABA y Zona Oeste sin sitio web. Revisá sus páginas públicas y redes comerciales."></textarea>
-<div class="row"><label for="limit" style="margin:0">Máximo</label><input id="limit" type="number" min="1" max="15" value="10"><button id="start">Iniciar búsqueda</button></div>
+<div class="row"><label for="limit" style="margin:0">Máximo (hasta 100)</label><input id="limit" type="number" min="1" max="100" value="50"><button id="start">Iniciar búsqueda</button></div>
 <div class="muted" style="margin-top:10px">Solo consulta información pública. No inicia sesión, no evita bloqueos y no envía mensajes.</div>
 <div id="status" class="status" hidden></div></section>
 <section class="panel"><div class="row" style="justify-content:space-between;margin:0"><strong>Prospectos guardados</strong><a class="button" href="/api/export.csv">Exportar CSV</a></div>
