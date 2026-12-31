@@ -130,10 +130,19 @@ def init_db() -> None:
                 summary TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS search_job_prospects (
+                search_job_id TEXT NOT NULL,
+                prospect_id INTEGER NOT NULL,
+                PRIMARY KEY (search_job_id, prospect_id),
+                FOREIGN KEY(search_job_id) REFERENCES search_jobs(id),
+                FOREIGN KEY(prospect_id) REFERENCES prospects(id)
+            )
+        """)
         conn.commit()
 
 
-def save_prospects(items: list[Prospect]) -> int:
+def save_prospects(items: list[Prospect], job_id: str) -> int:
     init_db()
     now = datetime.now(timezone.utc).isoformat()
     inserted = 0
@@ -141,34 +150,91 @@ def save_prospects(items: list[Prospect]) -> int:
         for item in items:
             row = item.model_dump()
             key = row.get("source_url") or f"{row['business_name']}|{row.get('city') or ''}"
-            exists = conn.execute(
-                """SELECT 1 FROM prospects WHERE
+            existing = conn.execute(
+                """SELECT id FROM prospects WHERE
                 COALESCE(NULLIF(source_url,''), business_name || '|' || COALESCE(city,'')) = ?
                 LIMIT 1""", (key,)
             ).fetchone()
-            if exists:
-                continue
+            if existing:
+                prospect_id = existing[0]
+            else:
+                cursor = conn.execute(
+                    """INSERT INTO prospects
+                    (business_name,category,city,website,public_phone,public_email,
+                     instagram_url,facebook_url,source_url,opportunity,evidence,created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (row["business_name"], row.get("category"), row.get("city"),
+                     row.get("website"), row.get("public_phone"), row.get("public_email"),
+                     row.get("instagram_url"), row.get("facebook_url"), row.get("source_url"),
+                     row.get("opportunity"), row.get("evidence"), now)
+                )
+                prospect_id = cursor.lastrowid
+                inserted += 1
             conn.execute(
-                """INSERT INTO prospects
-                (business_name,category,city,website,public_phone,public_email,
-                 instagram_url,facebook_url,source_url,opportunity,evidence,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (row["business_name"], row.get("category"), row.get("city"),
-                 row.get("website"), row.get("public_phone"), row.get("public_email"),
-                 row.get("instagram_url"), row.get("facebook_url"), row.get("source_url"),
-                 row.get("opportunity"), row.get("evidence"), now)
+                "INSERT OR IGNORE INTO search_job_prospects (search_job_id, prospect_id) VALUES (?,?)",
+                (job_id, prospect_id)
             )
-            inserted += 1
         conn.commit()
     return inserted
 
 
-def get_prospects(limit: int = 200) -> list[dict]:
+def get_prospects(limit: int = 200, job_id: Optional[str] = None) -> list[dict]:
     init_db()
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM prospects ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        if job_id:
+            rows = conn.execute(
+                """SELECT p.* FROM prospects p
+                   JOIN search_job_prospects jp ON jp.prospect_id=p.id
+                   WHERE jp.search_job_id=? ORDER BY p.id DESC LIMIT ?""",
+                (job_id, limit)
+            ).fetchall()
+        else:
+            latest = conn.execute(
+                "SELECT id FROM search_jobs ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            if latest:
+                rows = conn.execute(
+                    """SELECT p.* FROM prospects p
+                       JOIN search_job_prospects jp ON jp.prospect_id=p.id
+                       WHERE jp.search_job_id=? ORDER BY p.id DESC LIMIT ?""",
+                    (latest["id"], limit)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM prospects ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(row) for row in rows]
+
+
+def is_caba_request(query: str) -> bool:
+    value = query.casefold()
+    return any(term in value for term in ("caba", "capital federal", "ciudad autónoma de buenos aires", "ciudad autonoma de buenos aires"))
+
+
+def is_caba_city(city: Optional[str]) -> bool:
+    if not city:
+        return False
+    value = city.casefold()
+    barrios = (
+        "agronomía", "almagro", "balvanera", "barracas", "belgrano", "boedo",
+        "caballito", "chacarita", "coghlan", "colegiales", "constitución",
+        "flores", "floresta", "la boca", "la paternal", "liniers", "mataderos",
+        "monserrat", "monte castro", "nueva pompeya", "núñez", "palermo",
+        "parque avellaneda", "parque chacabuco", "parque chas", "parque patricios",
+        "puerto madero", "recoleta", "retiro", "saavedra", "san cristóbal",
+        "san nicolás", "san telmo", "vélez sársfield", "versalles", "villa crespo",
+        "villa devoto", "villa general mitre", "villa lugano", "villa luro",
+        "villa ortúzar", "villa pueyrredón", "villa real", "villa riachuelo",
+        "villa santa rita", "villa soldati", "villa urquiza"
+    )
+    return any(term in value for term in ("caba", "capital federal", "ciudad autónoma", "ciudad autonoma")) or any(
+        barrio in value for barrio in barrios
+    )
+
+
+def validate_scope(prospects: list[Prospect], query: str) -> list[Prospect]:
+    if not is_caba_request(query):
+        return prospects
+    return [p for p in prospects if is_caba_city(p.city)]
 
 
 def update_job(job_id: str, **values) -> None:
@@ -209,8 +275,11 @@ async def run_search(job_id: str, query: str, limit: int) -> None:
             batch_limit = min(batch_size, limit - offset)
             batch_number = offset // batch_size + 1
             task = f"""
-            Investigá hasta {batch_limit} negocios comerciales REALES en Argentina.
-            Búsqueda y zona solicitada: {query}
+            Investigá hasta {batch_limit} negocios comerciales REALES.
+            Búsqueda y zona solicitada (restricción obligatoria): {query}
+            Si la zona solicitada es CABA, devolvé únicamente direcciones de barrios de CABA.
+            En el campo city indicá "CABA — [barrio]" y nunca uses "Buenos Aires" sin barrio.
+            No incluyas localidades del Gran Buenos Aires ni Provincia de Buenos Aires.
             Lote {batch_number}: buscá negocios distintos y ampliá la cobertura dentro
             de la zona indicada. Consultá buscadores, Google Maps y páginas públicas de
             empresas o perfiles comerciales de Instagram y Facebook cuando sean accesibles
@@ -235,8 +304,13 @@ async def run_search(job_id: str, query: str, limit: int) -> None:
             )
             result = await agent.run(max_steps=16, timeout=300)
             structured = result.structured_output
-            prospects = structured.prospects[:batch_limit] if structured and getattr(structured, "prospects", None) else []
-            saved = save_prospects(prospects) if prospects else 0
+            if not structured or not getattr(structured, "prospects", None):
+                raise RuntimeError(
+                    "El agente no devolvió resultados estructurados válidos. "
+                    "Revisá el log del servidor y la disponibilidad del modelo."
+                )
+            prospects = validate_scope(structured.prospects[:batch_limit], query)
+            saved = save_prospects(prospects, job_id) if prospects else 0
             total_found += len(prospects)
             total_saved += saved
             summary = result.final_result() or result.partial or ""
@@ -247,7 +321,8 @@ async def run_search(job_id: str, query: str, limit: int) -> None:
                        summary="\\n".join(summaries[-3:]))
         update_job(job_id, status="completed", progress=limit, found=total_found,
                    saved=total_saved, summary="\\n".join(summaries[-3:]) or
-                   "La investigación terminó. Revisá los resultados guardados.")
+                   ("No se encontraron negocios que cumplan los filtros solicitados."
+                    if total_found == 0 else "La investigación terminó. Revisá los resultados guardados."))
     except Exception as exc:
         update_job(job_id, status="error", error=str(exc)[:1200])
 
@@ -299,8 +374,8 @@ async def job_status(job_id: str, _: str = Depends(require_auth)):
     return job
 
 @app.get("/api/prospects")
-async def prospects(_: str = Depends(require_auth)):
-    return {"prospects": get_prospects()}
+async def prospects(job_id: Optional[str] = None, _: str = Depends(require_auth)):
+    return {"prospects": get_prospects(job_id=job_id)}
 
 
 @app.get("/api/export.csv")
@@ -345,10 +420,11 @@ button:disabled{opacity:.55}.muted{color:#64748b;font-size:13px}.status{padding:
 const box=document.querySelector('#status'),results=document.querySelector('#results'),button=document.querySelector('#start');
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function link(url,label){if(!url)return '';try{const u=new URL(url);if(!['http:','https:'].includes(u.protocol))return '';return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener">'+label+'</a>'}catch{return ''}}
-async function loadProspects(){try{const r=await fetch('/api/prospects');if(!r.ok)throw Error(await r.text());const data=await r.json();if(!data.prospects.length){results.textContent='Todavía no hay prospectos guardados.';return}
+async function readJson(response){const raw=await response.text();if(!raw)throw Error('El servidor devolvió una respuesta vacía (HTTP '+response.status+'). Revisá que el Codespace esté activo y que el servidor siga ejecutándose.');let data;try{data=JSON.parse(raw)}catch{throw Error('El servidor no devolvió JSON válido (HTTP '+response.status+'). '+raw.slice(0,240))}if(!response.ok)throw Error(data.detail||data.error||('Error HTTP '+response.status));return data}
+async function loadProspects(){try{const r=await fetch('/api/prospects',{headers:{'Accept':'application/json'}});const data=await readJson(r);if(!data.prospects.length){results.textContent='Todavía no hay prospectos guardados.';return}
 results.innerHTML=data.prospects.map(p=>'<article class="card"><h3>'+esc(p.business_name)+'</h3><div class="meta">'+esc(p.category||'Rubro no identificado')+' · '+esc(p.city||'Ubicación no identificada')+'</div>'+(p.opportunity?'<p>'+esc(p.opportunity)+'</p>':'')+(p.public_phone?'<span class="pill">'+esc(p.public_phone)+'</span>':'')+(p.public_email?'<span class="pill">'+esc(p.public_email)+'</span>':'')+'<div class="links">'+(p.public_phone?'<a href="https://wa.me/'+esc(p.public_phone.replace(/\\D/g,''))+'" target="_blank" rel="noopener">WhatsApp</a>':'')+(p.public_email?'<a href="mailto:'+esc(p.public_email)+'">Correo</a>':'')+link(p.website,'Web')+link(p.instagram_url,'Instagram')+link(p.facebook_url,'Facebook')+link(p.source_url,'Fuente')+'</div></article>').join('')}
 catch(e){results.textContent='No se pudieron cargar los prospectos: '+e.message}}
-async function poll(id){for(let i=0;i<1200;i++){await new Promise(r=>setTimeout(r,3000));const r=await fetch('/api/jobs/'+id);const j=await r.json();box.textContent='Estado: '+j.status+(j.found!==undefined?' · Encontrados: '+j.found+' · Nuevos guardados: '+j.saved:'')+(j.error?'\n'+j.error:'');if(j.status==='completed'||j.status==='error'){button.disabled=false;await loadProspects();if(j.summary)box.textContent+='\n\n'+j.summary;return}}button.disabled=false;box.textContent+='\nLa búsqueda sigue en proceso. Podés volver a consultar.'}
-button.addEventListener('click',async()=>{const query=document.querySelector('#query').value.trim(),limit=Number(document.querySelector('#limit').value);if(query.length<8){alert('Escribí una búsqueda más específica.');return}button.disabled=true;box.hidden=false;box.textContent='Iniciando navegador y agente…';try{const r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,limit})});const d=await r.json();if(!r.ok)throw Error(d.detail||'No se pudo iniciar');await poll(d.job_id)}catch(e){box.textContent='Error: '+e.message;button.disabled=false}});
+async function poll(id){for(let i=0;i<1200;i++){await new Promise(r=>setTimeout(r,3000));const r=await fetch('/api/jobs/'+id,{headers:{'Accept':'application/json'}});const j=await readJson(r);box.textContent='Estado: '+j.status+(j.found!==undefined?' · Encontrados: '+j.found+' · Nuevos guardados: '+j.saved:'')+(j.error?'\n'+j.error:'');if(j.status==='completed'||j.status==='error'){button.disabled=false;await loadProspects();if(j.summary)box.textContent+='\n\n'+j.summary;return}}button.disabled=false;box.textContent+='\nLa búsqueda sigue en proceso. Podés volver a consultar.'}
+button.addEventListener('click',async()=>{const query=document.querySelector('#query').value.trim(),limit=Number(document.querySelector('#limit').value);if(query.length<8){alert('Escribí una búsqueda más específica.');return}button.disabled=true;box.hidden=false;box.textContent='Iniciando navegador y agente…';try{if(!Number.isInteger(limit)||limit<1||limit>100)throw Error('El máximo debe estar entre 1 y 100.');const r=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({query,limit})});const d=await readJson(r);await poll(d.job_id)}catch(e){box.textContent='Error: '+e.message;button.disabled=false}});
 loadProspects();
 </script></body></html>"""
