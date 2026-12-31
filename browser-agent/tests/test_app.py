@@ -33,7 +33,7 @@ class SearchIsolationTests(unittest.TestCase):
                         """INSERT INTO search_jobs
                            (id,query,requested,status,created_at,updated_at)
                            VALUES (?,?,1,'completed','2026-01-01','2026-01-01')""",
-                        [("job-a", "Cafés CABA",), ("job-b", "Dentistas CABA",)]
+                        [("job-a", "Cafés CABA", 1, "completed", "2026-01-01", "2026-01-01"), ("job-b", "Dentistas CABA", 1, "completed", "2026-01-01", "2026-01-01")]
                     )
                 cafe = app.Prospect(
                     business_name="Cafe Uno", category="Cafetería", city="CABA — Palermo",
