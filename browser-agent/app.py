@@ -7,6 +7,9 @@ import os
 import secrets
 import sqlite3
 import uuid
+import hashlib
+import hmac
+from urllib.parse import parse_qs
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -14,9 +17,8 @@ from typing import Optional
 os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
 
 from browser_use import Agent, Browser, ChatGoogle
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent
@@ -25,8 +27,9 @@ DB_PATH = DATA_DIR / "prospects.sqlite3"
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
 app = FastAPI(title="Prospección comercial", docs_url=None, redoc_url=None)
-security = HTTPBasic()
 jobs: dict[str, dict] = {}
+SESSION_COOKIE = "prospection_session"
+
 
 
 class SearchRequest(BaseModel):
@@ -52,16 +55,57 @@ class ProspectBatch(BaseModel):
     prospects: list[Prospect] = Field(default_factory=list)
 
 
-def require_auth(credentials: HTTPBasicCredentials = Depends(security)) -> str:
+def session_token() -> str:
+    secret = os.getenv("APP_PASSWORD", "")
+    if not secret:
+        return ""
+    return hmac.new(secret.encode(), b"agentes-ia-admin-session", hashlib.sha256).hexdigest()
+
+
+def require_auth(request: Request) -> str:
+    expected = session_token()
+    supplied = request.cookies.get(SESSION_COOKIE, "")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Falta configurar APP_PASSWORD en Codespaces.")
+    if not secrets.compare_digest(supplied, expected):
+        if request.url.path == "/":
+            raise HTTPException(status_code=303, headers={"Location": "/login"})
+        raise HTTPException(status_code=401, detail="Sesión no válida. Volvé a iniciar sesión en /login.")
+    return "admin"
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page():
+    if not os.getenv("APP_PASSWORD", ""):
+        return HTMLResponse("<h2>Falta configurar APP_PASSWORD en GitHub Codespaces Secrets.</h2>", status_code=503)
+    return """<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Acceso · Prospección comercial</title><style>body{font-family:system-ui;background:#f4f6fa;margin:0;padding:24px;color:#172033}
+    main{max-width:420px;margin:12vh auto;background:white;padding:24px;border-radius:16px}input,button{width:100%;padding:13px;margin-top:12px;border-radius:9px;font:inherit;box-sizing:border-box}
+    input{border:1px solid #cbd5e1}button{border:0;background:#0f766e;color:white;font-weight:700}</style>
+    <main><h2>Prospección comercial</h2><p>Ingresá la contraseña del panel.</p><form method="post" action="/login">
+    <label for="password">Contraseña</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Ingresar</button></form></main></html>"""
+
+
+@app.post("/login")
+async def login(request: Request):
     expected = os.getenv("APP_PASSWORD", "")
     if not expected:
         raise HTTPException(status_code=503, detail="Falta configurar APP_PASSWORD en Codespaces.")
-    valid_user = secrets.compare_digest(credentials.username.encode(), b"admin")
-    valid_password = secrets.compare_digest(credentials.password.encode(), expected.encode())
-    if not (valid_user and valid_password):
-        raise HTTPException(status_code=401, detail="Credenciales incorrectas",
-                            headers={"WWW-Authenticate": "Basic"})
-    return credentials.username
+    body = (await request.body()).decode("utf-8", errors="replace")
+    supplied = parse_qs(body).get("password", [""])[0]
+    if not secrets.compare_digest(supplied.encode(), expected.encode()):
+        return HTMLResponse("<h3>Contraseña incorrecta. Volvé atrás e intentá nuevamente.</h3>", status_code=401)
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie(SESSION_COOKIE, session_token(), httponly=True, samesite="lax", max_age=86400, path="/")
+    return response
+
+
+@app.post("/logout")
+async def logout():
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return response
 
 
 def init_db() -> None:
