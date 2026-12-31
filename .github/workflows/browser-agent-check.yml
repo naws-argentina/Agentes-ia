@@ -36,6 +36,7 @@ jobs:
           python -c "from browser_use import Agent, Browser, ChatGoogle; from app import app; print('imports-ok', app.title)"
       - name: Install Chromium and system dependencies
         run: |
+          python -m pip install uv
           python -m playwright install --with-deps chromium
           browser-use install
       - name: Verify headless Chromium
